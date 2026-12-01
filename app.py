@@ -209,6 +209,10 @@ class App:
         self.last_crash_log = 0.0
         self.last_frame_t = time.time()
         self.last_ball_crop = None
+        # overlay_wanted is the player's F9 preference.  overlay_enabled is
+        # the EFFECTIVE state: it is forced off while auto-daub is on, so F9
+        # can never resurrect the dim layer behind the auto-clicker.
+        self.overlay_wanted = True
         self.overlay_enabled = True
         self.running = True
         self.paused = False
@@ -326,6 +330,15 @@ class App:
         except Exception as e:
             print("auto-daub memory load failed:", e)
 
+    def _sync_overlay(self) -> None:
+        """Effective dim state = F9 preference, forced off by auto-daub."""
+        self.overlay_enabled = self.overlay_wanted and not self.auto_daub
+        if (self.overlay_enabled and self.current_cells
+                and self.card_visible and not self.dry_run):
+            self.show_cells(*self.current_cells)
+        elif self.overlay is not None:
+            self.overlay.hide()
+
     def _toggle_auto_daub(self) -> None:
         self.auto_daub = not self.auto_daub
         if self.bar is not None:
@@ -333,22 +346,13 @@ class App:
         # Do NOT clear auto_daub_clicked here - clearing it mid-round
         # causes re-clicks on already-daubed cells (wrong daub = -100 pts).
         # The set is cleared on new round only.
+        # Auto-daub clicks for us, so the dim overlay is no longer needed:
+        # hide it while auto-daub is on, restore the F9 preference when off.
+        self._sync_overlay()
         if self.auto_daub:
-            # Auto-daub clicks for us, so the dim overlay is no longer
-            # needed: hide it to free screen space and stop it from
-            # covering power-up visuals (Instant Ball balls etc.).
-            self.overlay_enabled = False
-            if self.overlay is not None:
-                self.overlay.hide()
             print("AUTO-DAUB ON  (clicking called cells automatically)")
             self.status("SCANNING", "auto-daub ON", "green")
         else:
-            self.overlay_enabled = True
-            if self.current_cells and self.card_visible:
-                try:
-                    self.show_cells(*self.current_cells)
-                except Exception:
-                    pass
             print("AUTO-DAUB OFF")
             self.status("SCANNING", "auto-daub OFF", "amber")
 
@@ -357,6 +361,13 @@ class App:
             return
         import ctypes
         user32 = ctypes.windll.user32
+        user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+        user32.GetCursorPos.restype = ctypes.c_bool
+        user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        user32.SetCursorPos.restype = ctypes.c_bool
+        user32.mouse_event.argtypes = [ctypes.c_ulong, ctypes.c_ulong,
+                                       ctypes.c_ulong, ctypes.c_ulong,
+                                       ctypes.c_void_p]
 
         class P(ctypes.Structure):
             _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
@@ -365,22 +376,38 @@ class App:
         user32.GetCursorPos(ctypes.byref(pt))
         sx, sy = pt.x, pt.y
         g = self.grid
-        for (r, c) in cells:
-            if (r, c) in self.auto_daub_clicked:
-                continue
-            if self.daubed[r][c]:
-                continue
-            cx = (g.xs[c] + g.xs[c + 1]) // 2
-            cy = (g.ys[r] + g.ys[r + 1]) // 2
-            user32.SetCursorPos(cx, cy)
-            user32.mouse_event(0x0002, 0, 0, 0, 0)
-            user32.mouse_event(0x0004, 0, 0, 0, 0)
-            self.auto_daub_clicked.add((r, c))
-            num = self.card[r][c] if self.card is not None else None
-            self.auto_daub_history.append((num, time.time()))
-            print(f"auto-daub: clicked r{r+1}c{c+1} "
-                  f"({num})  total={len(self.auto_daub_history)}")
-        user32.SetCursorPos(sx, sy)
+        try:
+            for (r, c) in cells:
+                # Never click the same cell twice: a second click un-daubs it
+                # and costs -100.  auto_daub_clicked is the persistent memory,
+                # daubed is the visual state; check BOTH.
+                if not (0 <= r < 5 and 0 <= c < 5):
+                    print(f"auto-daub: rejected bad cell r{r}c{c}")
+                    continue
+                if (r, c) in self.auto_daub_clicked:
+                    continue
+                if (r, c) in getattr(self, "free_cells", ()):
+                    continue
+                if self.daubed[r][c]:
+                    continue
+                if self.daubed[2][2] and (r, c) == (2, 2):
+                    continue
+                cx = (g.xs[c] + g.xs[c + 1]) // 2
+                cy = (g.ys[r] + g.ys[r + 1]) // 2
+                user32.SetCursorPos(cx, cy)
+                user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+                # A 0 ms press is dropped by some browsers/canvas games.
+                # 8 ms is invisible to the player but makes the click land.
+                time.sleep(0.008)
+                user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+                self.auto_daub_clicked.add((r, c))
+                num = self.card[r][c] if self.card is not None else None
+                self.auto_daub_history.append((num, time.time()))
+                print(f"auto-daub: clicked r{r+1}c{c+1} "
+                      f"({num})  total={len(self.auto_daub_history)}")
+        finally:
+            # Always put the player's cursor back, even if a click raises.
+            user32.SetCursorPos(sx, sy)
         # persist history
         try:
             os.makedirs(os.path.join(BASE_DIR, "temp"), exist_ok=True)
@@ -1548,7 +1575,13 @@ class App:
                   + str([self._cell_rect(r, c) for r, c in clean]))
             return
         holes = [self._cell_rect(r, c) for r, c in clean]
-        self.overlay.show(self.grid.rect, holes=holes, dim_alpha=235)
+        # overlay.show takes (x0, y0, WIDTH, HEIGHT).  Grid.rect is
+        # (x0, y0, x1, y1) - passing it directly made the dim window
+        # 1178x792 instead of 436x413 (it covered the whole right side of
+        # the screen).  Keep this conversion in one place.
+        g = self.grid
+        self.overlay.show((g.x0, g.y0, g.width, g.height),
+                          holes=holes, dim_alpha=235)
         if self.bar is not None:
             self.bar.raise_()
 
@@ -2049,15 +2082,16 @@ class App:
                     if kid == 1:
                         self._safe_detect()
                     elif kid == 2:
-                        self.overlay_enabled = not self.overlay_enabled
-                        if self.overlay_enabled and self.current_cells:
-                            try:
-                                self.show_cells(*self.current_cells)
-                            except Exception:
-                                self._guard_log()
-                        else:
-                            self.overlay.hide()
-                        print("overlay", "on" if self.overlay_enabled else "off")
+                        # F9 changes the player's preference only.  While
+                        # auto-daub is ON the effective overlay stays off, so
+                        # pressing F9 cannot bring the dark layer back.
+                        self.overlay_wanted = not self.overlay_wanted
+                        try:
+                            self._sync_overlay()
+                        except Exception:
+                            self._guard_log()
+                        print("overlay",
+                              "on" if self.overlay_enabled else "off (auto-daub)")
                     elif kid == 3:
                         self.running = False
                     elif kid == 4:
