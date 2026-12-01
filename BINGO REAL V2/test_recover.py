@@ -7,8 +7,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+PARENT = ROOT.parent
+for p in (ROOT, PARENT):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
 import vision as V
 

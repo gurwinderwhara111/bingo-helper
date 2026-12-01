@@ -30,7 +30,7 @@ import numpy as np
 
 import bingo as B
 import vision as V
-import strip as STRIP
+# strip.py lives in the "BINGO REAL V2" subfolder; imported below after BASE_DIR.
 from controls import ControlBar
 from overlay import Overlay
 
@@ -86,6 +86,10 @@ user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
 user32.DispatchMessageW.restype = ctypes.c_ssize_t
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# strip.py lives in the "BINGO REAL V2" subfolder; keep it importable.
+import sys as _sys
+_sys.path.insert(0, os.path.join(BASE_DIR, "BINGO REAL V2"))
+import strip as STRIP
 
 
 def setup_logging() -> None:
