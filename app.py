@@ -39,6 +39,7 @@ VERSION = "1.14"
 logging.disable(logging.INFO)
 
 VK_F8, VK_F9, VK_F10 = 0x77, 0x78, 0x79
+VK_F11 = 0x7A
 WM_HOTKEY = 0x0312
 PM_REMOVE = 0x0001
 
@@ -158,7 +159,7 @@ def set_dpi_aware() -> None:
 
 
 def register_hotkeys() -> None:
-    for kid, vk, name in ((1, VK_F8, "F8"), (2, VK_F9, "F9"), (3, VK_F10, "F10")):
+    for kid, vk, name in ((1, VK_F8, "F8"), (2, VK_F9, "F9"), (3, VK_F10, "F10"), (4, VK_F11, "F11")):
         if not user32.RegisterHotKey(None, kid, 0, vk):
             print(f"warning: could not register {name} (already in use?)")
 
@@ -247,6 +248,8 @@ class App:
         self._strip_rebase = 0
         self.auto_daub = False
         self.auto_daub_clicked = set()
+        self.auto_daub_history = []
+        self._auto_daub_loaded = False
     # ------------------------------------------------------------ status
 
     def status(self, line1: str, line2: str = "", color: str = "green") -> None:
@@ -295,6 +298,32 @@ class App:
             self.status("SCANNING", "watching for calls", "green")
             print("resumed")
 
+    def _load_auto_daub_memory(self) -> None:
+        if self._auto_daub_loaded:
+            return
+        self._auto_daub_loaded = True
+        if self.card is None:
+            return
+        path = os.path.join(BASE_DIR, "temp", "auto_daub.json")
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            saved_card = d.get("card")
+            cur_card = [list(r) for r in self.card]
+            if saved_card != cur_card:
+                return
+            self.auto_daub_clicked = set(
+                tuple(x) for x in d.get("clicked", []))
+            self.auto_daub_history = [tuple(x) for x in d.get("history", [])]
+            if self.auto_daub_clicked:
+                print(f"auto-daub: restored "
+                      f"{len(self.auto_daub_clicked)} clicked cells "
+                      f"from memory")
+        except Exception as e:
+            print("auto-daub memory load failed:", e)
+
     def _toggle_auto_daub(self) -> None:
         self.auto_daub = not self.auto_daub
         if self.bar is not None:
@@ -331,7 +360,25 @@ class App:
             user32.mouse_event(0x0002, 0, 0, 0, 0)
             user32.mouse_event(0x0004, 0, 0, 0, 0)
             self.auto_daub_clicked.add((r, c))
+            num = self.card[r][c] if self.card is not None else None
+            self.auto_daub_history.append((num, time.time()))
+            print(f"auto-daub: clicked r{r+1}c{c+1} "
+                  f"({num})  total={len(self.auto_daub_history)}")
         user32.SetCursorPos(sx, sy)
+        # persist history
+        try:
+            os.makedirs(os.path.join(BASE_DIR, "temp"), exist_ok=True)
+            path = os.path.join(BASE_DIR, "temp", "auto_daub.json")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"card": (self.card if self.card is not None
+                                    else None),
+                           "clicked": sorted(list(self.auto_daub_clicked)),
+                           "history": self.auto_daub_history},
+                          f)
+            os.replace(tmp, path)
+        except Exception as e:
+            print("auto-daub persist failed:", e)
 
     def _request_rescan(self) -> None:
         self.paused = False
@@ -971,6 +1018,7 @@ class App:
     def poll_ball(self, frame) -> None:
         if self.card is None:
             return
+        self._load_auto_daub_memory()
         # Ball reads keep running while a Pick Me Up-style popup is open:
         # the WorldWinner clock keeps running during these power-ups, so a
         # normal call that arrives in that window is a real ball that must
@@ -1081,6 +1129,7 @@ class App:
             return
         if not self.card_visible and self.popup is None:
             return
+        self._load_auto_daub_memory()
         try:
             self.strip.locate(self.grid, frame.shape)
             dark, stable, new, called, Ls, ref = self.strip.detect(frame)
@@ -1823,6 +1872,8 @@ class App:
         self.pending_card_n = 0
         self.popup = None
         self.auto_daub_clicked.clear()
+        self.auto_daub_history.clear()
+        self._auto_daub_loaded = False
         self.last_grid_crop = frame[grid.y0:grid.y1,
                                     grid.x0:grid.x1].copy()
         self._capture_baseline(frame)
@@ -1890,7 +1941,7 @@ class App:
         register_hotkeys()
         if not self.dry_run:
             print("\nBar: Scan / Pause / Resume / Quit."
-                  "  Hotkeys: F8 rescan, F9 overlay, F10 quit\n")
+                  "  Hotkeys: F8 rescan, F9 overlay, F10 quit, F11 auto-daub\n")
         else:
             print("\nF8 re-detect   F9 toggle overlay   F10 quit\n")
 
@@ -1919,6 +1970,8 @@ class App:
                         print("overlay", "on" if self.overlay_enabled else "off")
                     elif kid == 3:
                         self.running = False
+                    elif kid == 4:
+                        self._toggle_auto_daub()
 
                 if self.rescan_requested:
                     self.rescan_requested = False
@@ -2034,7 +2087,7 @@ class App:
                 traceback.print_exc()
 
     def cleanup(self) -> None:
-        for kid in (1, 2, 3):
+        for kid in (1, 2, 3, 4):
             try:
                 user32.UnregisterHotKey(None, kid)
             except Exception:
