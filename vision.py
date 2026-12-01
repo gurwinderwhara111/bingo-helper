@@ -1183,6 +1183,54 @@ def detect_instant_ball(img, grid: Grid, bboxes=None) -> bool:
     return top < grid.y0
 
 
+# Measured on the real Instant Ball screenshots (see
+# INSTANT_BALL_CALIBRATION.md).  OpenCV hue 0..179.  I wraps the wheel.
+LETTER_HUE_BANDS = (
+    ("I", 160, 180),
+    ("I", 0, 8),
+    ("O", 9, 27),
+    ("G", 65, 110),
+    ("B", 111, 134),
+    ("N", 135, 159),
+)
+
+
+def ball_hue(img, bbox):
+    """Dominant hue of a drawn ball's saturated ring, or None.
+
+    The glossy highlight and the white digits are low-saturation, so they are
+    excluded by the S>90 mask; what remains is the coloured ring, which is
+    what encodes the letter band.
+    """
+    if img is None or bbox is None:
+        return None
+    x, y, w, h = bbox
+    pad = max(1, int(0.10 * max(w, h)))
+    crop = img[max(0, y + pad):y + h - pad, max(0, x + pad):x + w - pad]
+    if crop.size == 0:
+        return None
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    sat, val, hue = hsv[:, :, 1], hsv[:, :, 2], hsv[:, :, 0]
+    mask = (sat > 90) & (val > 60)
+    if int(mask.sum()) < 30:
+        return None
+    hs = hue[mask].astype(np.float64)
+    ang = hs * (np.pi / 90.0)          # hue wraps at 180, so use a circular mean
+    mean = (np.arctan2(np.sin(ang).mean(), np.cos(ang).mean())
+            * (90.0 / np.pi)) % 180.0
+    return float(mean)
+
+
+def letter_from_hue(hue):
+    """Letter band implied by a ball's colour, or None when it is unclear."""
+    if hue is None:
+        return None
+    for letter, lo, hi in LETTER_HUE_BANDS:
+        if lo <= hue <= hi:
+            return letter
+    return None
+
+
 def find_popup_title(engine, img):
     """Return (title_bbox, text) when the screen is the Pick Me Up popup."""
     band = find_pink_band(img)

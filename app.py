@@ -57,6 +57,7 @@ ROUND_READABLE = 23    # cells a switch candidate must read before it is trusted
 MIN_CARD_WIDTH = 300   # px - below this, small cells make OCR errors multiply
 BALL_SCORE = 0.92      # minimum OCR confidence for a normal ball
 INSTANT_SCORE = 0.92   # minimum OCR confidence for an Instant Ball number
+INSTANT_HOLD = 2.5     # s an Instant Ball hole set survives the strip's own list
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -250,6 +251,7 @@ class App:
         self.auto_daub_clicked = set()
         self.auto_daub_history = []
         self._auto_daub_loaded = False
+        self.instant_hold_until = 0.0
     # ------------------------------------------------------------ status
 
     def status(self, line1: str, line2: str = "", color: str = "green") -> None:
@@ -1174,6 +1176,13 @@ class App:
             except Exception as e:
                 print("card recovery failed:", e)
         needed = self.strip.needed_daubs(self.card, self.daubed)
+        # An Instant Ball set still on screen must not be clobbered by the
+        # strip's own hole list - those power-up balls are real calls that
+        # the 75-board may not have marked yet.
+        if self.instant_cells and time.time() < self.instant_hold_until:
+            merged = set(needed) | {p for p in self.instant_cells
+                                    if not self.daubed[p[0]][p[1]]}
+            needed = sorted(merged)
         if needed != self.current_cells:
             self.current_cells = needed
             if needed and self.card_visible and self.overlay_enabled:
@@ -1235,6 +1244,37 @@ class App:
                             "strip: " + ", ".join(str(n) for n in new_nums),
                             "green" if self.card_visible else "amber")
 
+        # Instant auto-daub: don't wait for the 2-frame debounce before
+        # clicking.  Any cell that is clearly dark this frame (strong drop)
+        # and not yet called gets clicked immediately.
+        if (self.auto_daub and self.card_visible and self.popup is None
+                and self._strip_rebase == 0 and self.grid is not None
+                and time.time() >= self.instant_hold_until):
+            instant_cells = []
+            for cell_idx in dark:
+                if cell_idx in self.strip.called:
+                    continue
+                r, c = divmod(cell_idx, STRIP.COLS)
+                num = STRIP.number_for(r, c)
+                pos = None
+                try:
+                    pos = V.locate_number(self.card, num)
+                except Exception:
+                    pos = None
+                if pos is None:
+                    continue
+                rr, cc = pos
+                if self.daubed[rr][cc]:
+                    continue
+                if (rr, cc) in self.auto_daub_clicked:
+                    continue
+                if (ref - float(Ls[cell_idx])) < 22.0:
+                    continue
+                instant_cells.append((rr, cc))
+            if instant_cells:
+                self._auto_click_cells(instant_cells)
+
+
     def _poll_instant(self, frame, bboxes, crop, rx0: int, ry0: int,
                       prev_crop) -> None:
         """Read all large balls and show all matching holes together."""
@@ -1267,6 +1307,15 @@ class App:
                 max_unread = max(max_unread, ball["number_score"])
                 continue
             letter = V.letter_for(num) or "?"
+            # Colour cross-check: the ball's ring hue encodes the letter band.
+            hue_letter = V.letter_from_hue(V.ball_hue(frame, bbox))
+            if hue_letter is not None and hue_letter != letter:
+                # Cross-band misread: do not highlight a wrong cell.
+                print(f"instant ball rejected: {letter} {num} "
+                      f"(ball colour says {hue_letter})")
+                unread += 1
+                max_unread = max(max_unread, ball["number_score"])
+                continue
             key = (letter, num)
             if key in self.last_calls:
                 continue
@@ -1321,6 +1370,9 @@ class App:
         suffix = self._bingo_suffix()
         self.status("INSTANT BALL", summary + suffix, "green")
         self.show_cells(*self.current_cells)
+        self.instant_hold_until = time.time() + INSTANT_HOLD
+        if (self.auto_daub and self.card_visible and self.popup is None):
+            self._auto_click_cells(list(self.current_cells))
         if unread:
             # Allow a later frame to pick up any ball that failed OCR.
             self.last_ball_crop = None
@@ -1874,6 +1926,7 @@ class App:
         self.auto_daub_clicked.clear()
         self.auto_daub_history.clear()
         self._auto_daub_loaded = False
+        self.instant_hold_until = 0.0
         self.last_grid_crop = frame[grid.y0:grid.y1,
                                     grid.x0:grid.x1].copy()
         self._capture_baseline(frame)
@@ -1992,7 +2045,7 @@ class App:
 
                 now = time.perf_counter()
                 if now >= next_poll:
-                    next_poll = now + 0.12
+                    next_poll = now + 0.06
                     polls += 1
                     if self.max_polls and polls > self.max_polls:
                         break
