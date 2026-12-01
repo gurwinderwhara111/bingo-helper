@@ -1339,8 +1339,10 @@ class App:
                 max_unread = max(max_unread, ball["number_score"])
                 continue
             letter = V.letter_for(num) or "?"
-            # Colour cross-check: the ball's ring hue encodes the letter band.
-            hue_letter = V.letter_from_hue(V.ball_hue(frame, bbox))
+            # Colour cross-check, only where the hue cannot lie.  G (97) and
+            # B (106) overlap, so a strict check would veto every blue ball;
+            # letter_from_hue_trusted returns None there on purpose.
+            hue_letter = V.letter_from_hue_trusted(V.ball_hue(frame, bbox))
             if hue_letter is not None and hue_letter != letter:
                 # Cross-band misread: do not highlight a wrong cell.
                 print(f"instant ball rejected: {letter} {num} "
@@ -1608,11 +1610,13 @@ class App:
                 continue
             letter = ball["letter"]
             derived = V.letter_for(num)
-            if letter and derived != letter:
+            # The letter is redundant: 1..75 is banded, so the number alone
+            # fixes it.  A low-confidence letter (measured: the narrow "I"
+            # glyph reads as "N" at 0.47) must not veto a good number.
+            letter, agree = B.resolve_letter(letter, ball["letter_score"], num)
+            if not agree:
                 print(f"PICK ME UP reject: {letter} {num}, range says {derived}")
                 continue
-            if not letter:
-                letter = derived or "?"
             if num in offers:
                 continue
             offers.append(num)

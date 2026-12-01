@@ -1184,13 +1184,17 @@ def detect_instant_ball(img, grid: Grid, bboxes=None) -> bool:
 
 
 # Measured on the real Instant Ball screenshots (see
-# INSTANT_BALL_CALIBRATION.md).  OpenCV hue 0..179.  I wraps the wheel.
+# INSTANT_BALL_CALIBRATION.md) plus the Pick Me Up popup (PICK_ME_UP_SYSTEM.md).
+# OpenCV hue 0..179.  I wraps the wheel.
+#   O 13.5 | G 96.3-97.2 | B 105.3-106.0 | N 135.2-141.0 | I 176.5-180, 0.1
+# The G/B split at 101 is a best guess between two bands that are only nine
+# hue units apart - do NOT use this table as a hard veto (see HUE_TRUSTED).
 LETTER_HUE_BANDS = (
     ("I", 160, 180),
     ("I", 0, 8),
     ("O", 9, 27),
-    ("G", 65, 110),
-    ("B", 111, 134),
+    ("G", 65, 101),
+    ("B", 102, 134),
     ("N", 135, 159),
 )
 
@@ -1226,6 +1230,33 @@ def letter_from_hue(hue):
     if hue is None:
         return None
     for letter, lo, hi in LETTER_HUE_BANDS:
+        if lo <= hue <= hi:
+            return letter
+    return None
+
+
+# Only these hue windows are far enough from their neighbours to be trusted.
+# Measured ring hues (see INSTANT_BALL_CALIBRATION.md + PICK_ME_UP_SYSTEM.md):
+#   O 13.5 | G 96.3-97.2 | B 105.3-106.0 | N 135.2-141.0 | I 176.5-180, 0.1
+# G and B are nine hue units apart, so no window can separate them: a strict
+# hue check would reject every blue B ball.  N is 30 units from B and ~37 from
+# I, so only N and I are safe to use as a veto.
+HUE_TRUSTED = (
+    ("N", 130.0, 159.0),
+    ("I", 168.0, 180.0),
+    ("I", 0.0, 4.0),
+)
+
+
+def letter_from_hue_trusted(hue):
+    """Letter implied by colour, only where the hue cannot be misread.
+
+    Returns None for the G/B region on purpose: those two bands overlap, so a
+    guess there would veto good balls instead of catching bad ones.
+    """
+    if hue is None:
+        return None
+    for letter, lo, hi in HUE_TRUSTED:
         if lo <= hue <= hi:
             return letter
     return None

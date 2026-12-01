@@ -62,6 +62,43 @@ def locate_number(values: Sequence[Sequence[Optional[int]]],
     return None
 
 
+# A ball's letter is fully determined by its 1..75 band, so the letter OCR is
+# redundant.  Only a *confident* letter may veto the number.
+LETTER_TRUST = 0.85
+
+# Same rule as vision.letter_for; kept here so the board module stays free of
+# cv2.  test_pickup.py asserts the two tables agree.
+LETTER_BANDS = (("B", 1, 15), ("I", 16, 30), ("N", 31, 45),
+                ("G", 46, 60), ("O", 61, 75))
+
+
+def letter_for(number: Optional[int]) -> Optional[str]:
+    if number is None:
+        return None
+    for letter, lo, hi in LETTER_BANDS:
+        if lo <= number <= hi:
+            return letter
+    return None
+
+
+def resolve_letter(letter: str, letter_score: float, number: int,
+                   trust: float = LETTER_TRUST) -> tuple[str, bool]:
+    """Reconcile an OCR'd ball letter with the letter implied by its number.
+
+    Returns (letter, agree).  ``agree`` is False only when the letter OCR was
+    confident AND contradicted the number's band - i.e. the read is junk.
+
+    A low-confidence letter is ignored rather than trusted.  Measured on the
+    real 11:29 Pick Me Up popup: the narrow "I" glyph read back as "N" at 0.47
+    while the number read 18 at 1.00, so an unconditional cross-check threw
+    away a good offer.
+    """
+    derived = letter_for(number)
+    if letter and letter_score >= trust:
+        return letter, derived in (None, letter)
+    return derived or letter or "?", True
+
+
 @dataclass(frozen=True)
 class PickChoice:
     number: int
