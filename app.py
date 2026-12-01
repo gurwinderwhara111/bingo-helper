@@ -330,7 +330,9 @@ class App:
         self.auto_daub = not self.auto_daub
         if self.bar is not None:
             self.bar.set_auto(self.auto_daub)
-        self.auto_daub_clicked.clear()
+        # Do NOT clear auto_daub_clicked here - clearing it mid-round
+        # causes re-clicks on already-daubed cells (wrong daub = -100 pts).
+        # The set is cleared on new round only.
         if self.auto_daub:
             # Auto-daub clicks for us, so the dim overlay is no longer
             # needed: hide it to free screen space and stop it from
