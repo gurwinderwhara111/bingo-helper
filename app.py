@@ -245,6 +245,8 @@ class App:
         self._strip_hole_sig = None
         self._recovered_this_lock = False
         self._strip_rebase = 0
+        self.auto_daub = False
+        self.auto_daub_clicked = set()
     # ------------------------------------------------------------ status
 
     def status(self, line1: str, line2: str = "", color: str = "green") -> None:
@@ -292,6 +294,44 @@ class App:
                 self.show_cells(*self.current_cells)
             self.status("SCANNING", "watching for calls", "green")
             print("resumed")
+
+    def _toggle_auto_daub(self) -> None:
+        self.auto_daub = not self.auto_daub
+        if self.bar is not None:
+            self.bar.set_auto(self.auto_daub)
+        self.auto_daub_clicked.clear()
+        if self.auto_daub:
+            print("AUTO-DAUB ON  (clicking called cells automatically)")
+            self.status("SCANNING", "auto-daub ON", "green")
+        else:
+            print("AUTO-DAUB OFF")
+            self.status("SCANNING", "auto-daub OFF", "amber")
+
+    def _auto_click_cells(self, cells) -> None:
+        if not cells or self.grid is None:
+            return
+        import ctypes
+        user32 = ctypes.windll.user32
+
+        class P(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        pt = P()
+        user32.GetCursorPos(ctypes.byref(pt))
+        sx, sy = pt.x, pt.y
+        g = self.grid
+        for (r, c) in cells:
+            if (r, c) in self.auto_daub_clicked:
+                continue
+            if self.daubed[r][c]:
+                continue
+            cx = (g.xs[c] + g.xs[c + 1]) // 2
+            cy = (g.ys[r] + g.ys[r + 1]) // 2
+            user32.SetCursorPos(cx, cy)
+            user32.mouse_event(0x0002, 0, 0, 0, 0)
+            user32.mouse_event(0x0004, 0, 0, 0, 0)
+            self.auto_daub_clicked.add((r, c))
+        user32.SetCursorPos(sx, sy)
 
     def _request_rescan(self) -> None:
         self.paused = False
@@ -1025,6 +1065,10 @@ class App:
         self._handle_ball(frame, bbox,
                           settled=self._ball_settled(crop, x0, y0, bbox,
                                                      prev_crop))
+        # Auto-daub: click the highlighted cell instantly (opt-in toggle).
+        if (self.auto_daub and self.current_cells and self.card_visible
+                and self.popup is None):
+            self._auto_click_cells(list(self.current_cells))
 
     def poll_strip(self, frame) -> None:
         """Number source: the 1..75 called-number board.
@@ -1100,6 +1144,10 @@ class App:
             # daub is seen or a new round starts (never let the 3.5 s
             # "provisional" timeout clear a real called number)
             self.highlight_deadline = time.time() + HIGHLIGHT_TIMEOUT
+        # Auto-daub: click the highlighted cells instantly (opt-in toggle).
+        if (self.auto_daub and needed and self.card_visible
+                and self.popup is None and self._strip_rebase == 0):
+            self._auto_click_cells(list(needed))
         new_nums = self.strip.new_numbers(new)
         if new_nums:
             # A burst means the board was hidden at lock time (seeding) or a
@@ -1774,6 +1822,7 @@ class App:
         self.pending_card = None
         self.pending_card_n = 0
         self.popup = None
+        self.auto_daub_clicked.clear()
         self.last_grid_crop = frame[grid.y0:grid.y1,
                                     grid.x0:grid.x1].copy()
         self._capture_baseline(frame)
@@ -1815,7 +1864,7 @@ class App:
 
         if not self.dry_run:
             self.bar = ControlBar(self._request_rescan, self._toggle_pause,
-                                  self._request_quit)
+                                  self._request_quit, self._toggle_auto_daub)
             self.bar.set_status("STARTING", "loading vision...", "amber")
             self.bar.raise_()
 

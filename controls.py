@@ -56,7 +56,7 @@ NULL_BRUSH = 5
 NULL_PEN = 8
 TRANSPARENT = 1
 
-W, H = 520, 70
+W, H = 560, 70
 
 HDC = wintypes.HDC
 HWND = wintypes.HWND
@@ -237,10 +237,12 @@ POS_FILE = os.path.join(BASE_DIR, "bar_pos.txt")
 
 
 class ControlBar:
-    def __init__(self, on_scan, on_pause, on_quit) -> None:
+    def __init__(self, on_scan, on_pause, on_quit, on_auto=None) -> None:
         self._on_scan = on_scan
         self._on_pause = on_pause
         self._on_quit = on_quit
+        self._on_auto = on_auto
+        self._auto_on = False
         self._hwnd = None
         self._wndproc_ref = WNDPROC(self._wndproc)
         self._hinst = kernel32.GetModuleHandleW(None)
@@ -344,6 +346,12 @@ class ControlBar:
         self._paused = paused
         self._invalidate()
 
+    def set_auto(self, on: bool) -> None:
+        if on == self._auto_on:
+            return
+        self._auto_on = on
+        self._invalidate()
+
     def raise_(self) -> None:
         if self._hwnd:
             user32.SetWindowPos(self._hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0,
@@ -372,9 +380,10 @@ class ControlBar:
 
     def _buttons(self):
         return {
-            "scan": (326, 20, 64, 30),
-            "pause": (396, 20, 60, 30),
-            "quit": (462, 20, 44, 30),
+            "scan": (326, 20, 52, 30),
+            "pause": (384, 20, 52, 30),
+            "auto": (442, 20, 52, 30),
+            "quit": (500, 20, 44, 30),
         }
 
     def _hit(self, x: int, y: int):
@@ -389,6 +398,9 @@ class ControlBar:
                 self._on_scan()
             elif action == "pause":
                 self._on_pause()
+            elif action == "auto":
+                if self._on_auto is not None:
+                    self._on_auto()
             elif action == "quit":
                 self._on_quit()
         except Exception as exc:  # never let a button kill the loop
@@ -514,6 +526,7 @@ class ControlBar:
         labels = {
             "scan": "Scan",
             "pause": "Resume" if self._paused else "Pause",
+            "auto": "AUTO" if self._auto_on else "Auto",
             "quit": "Quit",
         }
 
@@ -524,6 +537,8 @@ class ControlBar:
             elif self._hover == name:
                 fill = rgb(58, 58, 72)
             elif name == "pause" and self._paused:
+                fill = rgb(30, 70, 46)
+            elif name == "auto" and self._auto_on:
                 fill = rgb(30, 70, 46)
             else:
                 fill = rgb(36, 36, 46)
