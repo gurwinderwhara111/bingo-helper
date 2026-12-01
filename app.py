@@ -1274,6 +1274,24 @@ class App:
             if instant_cells:
                 self._auto_click_cells(instant_cells)
 
+        # Instant Ball power-up: 3 large balls above the card.  The 75-board
+        # does not show these, so handle them here too (strip mode has no
+        # poll_ball).  _poll_instant reads all of them in one pass, filters
+        # to on-card cells, and (if auto-daub is on) clicks them in a batch.
+        if (self.card_visible and self.popup is None and self.grid is not None):
+            try:
+                x0, y0, x1, y1 = self._ball_region(frame)
+                crop = frame[y0:y1, x0:x1]
+                if crop.size:
+                    sub = self._sub_grid(x0, y0)
+                    bbs = V.find_balls(crop, sub, max_balls=3)
+                    bbs = [(b[0] + x0, b[1] + y0, b[2], b[3]) for b in bbs]
+                    if len(bbs) >= 2 and V.detect_instant_ball(frame, self.grid, bbs):
+                        self._poll_instant(frame, bbs, crop, x0, y0,
+                                           self.last_ball_crop)
+            except Exception as e:
+                print("instant ball (strip) failed:", e)
+
 
     def _poll_instant(self, frame, bboxes, crop, rx0: int, ry0: int,
                       prev_crop) -> None:
