@@ -332,9 +332,21 @@ class App:
             self.bar.set_auto(self.auto_daub)
         self.auto_daub_clicked.clear()
         if self.auto_daub:
+            # Auto-daub clicks for us, so the dim overlay is no longer
+            # needed: hide it to free screen space and stop it from
+            # covering power-up visuals (Instant Ball balls etc.).
+            self.overlay_enabled = False
+            if self.overlay is not None:
+                self.overlay.hide()
             print("AUTO-DAUB ON  (clicking called cells automatically)")
             self.status("SCANNING", "auto-daub ON", "green")
         else:
+            self.overlay_enabled = True
+            if self.current_cells and self.card_visible:
+                try:
+                    self.show_cells(*self.current_cells)
+                except Exception:
+                    pass
             print("AUTO-DAUB OFF")
             self.status("SCANNING", "auto-daub OFF", "amber")
 
@@ -1387,7 +1399,8 @@ class App:
         print(f"INSTANT BALL: {summary}")
         suffix = self._bingo_suffix()
         self.status("INSTANT BALL", summary + suffix, "green")
-        self.show_cells(*self.current_cells)
+        if self.overlay_enabled:
+            self.show_cells(*self.current_cells)
         self.instant_hold_until = time.time() + INSTANT_HOLD
         if (self.auto_daub and self.card_visible and self.popup is None):
             self._auto_click_cells(list(self.current_cells))
