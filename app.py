@@ -16,10 +16,12 @@ Hotkeys are optional fallbacks:
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import sys
 import time
+import threading
 import traceback
 from ctypes import wintypes
 
@@ -28,6 +30,7 @@ import numpy as np
 
 import bingo as B
 import vision as V
+import strip as STRIP
 from controls import ControlBar
 from overlay import Overlay
 
@@ -42,10 +45,10 @@ PM_REMOVE = 0x0001
 CELL_CMP = 48          # size used to compare one cell with its round baseline
 CELL_DIFF = 12.0       # mean per-pixel diff that counts as "this cell changed"
 DAUB_DIFF = 18.0       # stronger diff that confirms a real daub
-DAUB_SAT = 0.40        # daub fill must also cover this much of the cell
+DAUB_SAT = 0.25        # daub fill must also cover this much of the cell
 ROUND_CHANGE = 12      # changed cells that mean "card covered or re-dealt"
 ROUND_CHECK = 0.3      # seconds between cheap cell-change checks
-HIGHLIGHT_TIMEOUT = 0.0 # 0 disables stale auto-hide: never remove valid guidance
+HIGHLIGHT_TIMEOUT = 3.5  # v1.15: an unconfirmed hole expires (0 = never, dead code)
 GRID_STABLE_DIFF = 8.0 # saved grid-crop diff below this means "grid has not moved"
 POPUP_RETRY = 0.5      # seconds between failed Pick Me Up title reads
 PICK_RETRY = 0.25      # seconds between Pick Me Up reads while balls pop in
@@ -198,6 +201,7 @@ class App:
         self.pending_box: tuple[int, int, int, int] | None = None
         self.crash_count = 0
         self.last_crash_log = 0.0
+        self.last_frame_t = time.time()
         self.last_ball_crop = None
         self.overlay_enabled = True
         self.running = True
@@ -209,6 +213,8 @@ class App:
         self.dry_run = False          # offline test: never show the overlay
         self.last_grid_crop = None
         self.cell_baseline = None     # 25 cell crops from the start of the round
+        self._poll_changed_frame = None   # v1.15: per-poll cell-diff cache
+        self._poll_changed_value = -1
         self.card_visible = False     # saved card is on screen and trusted
         self.pending_card = None      # different card waiting for a 2nd read
         self.pending_card_n = 0
@@ -228,7 +234,13 @@ class App:
         self.instant_active = False
         self.highlight_deadline = 0.0
         self.initial_uncertain = False
-
+        # 1..75 board mode (opt-in via --strip)
+        self.strip_mode = False
+        self.strip_calib_path = None
+        self.strip = None
+        self._strip_hole_sig = None
+        self._recovered_this_lock = False
+        self._strip_rebase = 0
     # ------------------------------------------------------------ status
 
     def status(self, line1: str, line2: str = "", color: str = "green") -> None:
@@ -305,7 +317,13 @@ class App:
             return self.source_image
         if self.cam is None:
             return None
-        return self.cam.get_latest_frame()
+        try:
+            frame = self.cam.get_latest_frame()
+        except Exception:
+            return None
+        if frame is not None:
+            self.last_frame_t = time.time()
+        return frame
 
     # ------------------------------------------------------------ detection
 
@@ -340,6 +358,9 @@ class App:
         self.instant_banner = None
         self.instant_active = False
         self.highlight_deadline = 0.0
+        if self.strip is not None:
+            self.strip.reset()
+            self._recovered_this_lock = False
         self.overlay.hide()
 
     def _set_card_visible(self, visible: bool) -> None:
@@ -395,6 +416,22 @@ class App:
         """How many of the 25 cells differ from the saved round baseline."""
         return sum(1 for d in self._cell_diffs(frame, grid) if d > CELL_DIFF)
 
+    def _poll_changed_count(self, frame) -> int:
+        """Changed-cell count for this poll, computed once and reused.
+
+        v1.15: `check_round` and `poll_ball` both needed this number, so both
+        computed it - 50 cell crops and resizes per poll.  The count is cached
+        per frame (frames are never reused inside one poll, and the main loop
+        invalidates it at the top of every tick).
+        """
+        if (self._poll_changed_frame is frame
+                and self._poll_changed_value >= 0):
+            return self._poll_changed_value
+        value = self._changed_cells(frame)
+        self._poll_changed_frame = frame
+        self._poll_changed_value = value
+        return value
+
     def _reset_daubed(self, free=None) -> None:
         """Start a fresh round's authoritative daub matrix."""
         if free is not None:
@@ -439,6 +476,10 @@ class App:
             if d < DAUB_DIFF:
                 continue
             r, c = divmod(i, 5)
+            # The FREE space is already daubed; never treat its stamp as a
+            # new daub (it is always on screen and would re-fire forever).
+            if (r, c) in getattr(self, "free_cells", set()):
+                continue
             # A popup or hover can change a cell without daubing it. Real
             # daubs in this game fill the cell with saturated colour.
             if frame is not None and self._cell_saturation(frame, r, c) < DAUB_SAT:
@@ -665,6 +706,18 @@ class App:
         self.overlay.hide()
         self.card_visible = True
         self.detect_fail = 0
+        if self.strip is not None:
+            self.strip.reset()
+            self._recovered_this_lock = False
+            self.strip.mark_card_changed()
+            # restore persisted memory if the locked card matches
+            try:
+                path = os.path.join(BASE_DIR, "temp", "called.json")
+                if self.strip.reload(path, self.card):
+                    self.current_cells = [tuple(x) for x in self.strip.restored_current]
+                    print(f"strip: restored {len(self.strip.called)} called numbers from temp memory")
+            except Exception as e:
+                print("strip reload failed:", e)
         self.status("SCANNING", "watching for calls", "green")
 
         print(f"\ngrid: ({grid.x0},{grid.y0})-({grid.x1},{grid.y1})  "
@@ -909,14 +962,22 @@ class App:
         prev_crop = self.last_ball_crop
         self.last_ball_crop = crop.copy()
 
-        # A pink modal whose title physically starts above the card covers
-        # the ball strip itself - its own balls would pollute every read, so
-        # skip this frame.  A title lower on the card (Pick Me Up over the
-        # card body) leaves the strip untouched and reads continue.
-        band = V.find_pink_band(frame)
-        if (band is not None and band[1] < self.grid.y0
-                and self._changed_cells(frame) >= ROUND_CHANGE):
-            return
+        # A pink modal whose title physically starts above the card covers the
+        # ball strip itself - its own balls would pollute every read, so skip
+        # this frame.  A title lower on the card (Pick Me Up over the card body)
+        # leaves the strip untouched and reads continue.
+        #
+        # v1.15: the cheap cell-diff gate is evaluated FIRST.  find_pink_band
+        # costs 46 ms per call on the i3-1115G4 (full-frame HSV + morphology +
+        # connected components) and it used to run on 156 of 237 polls, where
+        # the guard below could not fire because `_changed_cells >= ROUND_CHANGE`
+        # was true on 0 of those 237 polls.  That was ~25% of the loop burned on
+        # a condition that is always False.  Same answer, no wasted work.
+        changed = self._poll_changed_count(frame)
+        if changed >= ROUND_CHANGE:
+            band = V.find_pink_band(frame)
+            if band is not None and band[1] < self.grid.y0:
+                return
 
         bboxes = V.find_balls(crop, self._sub_grid(x0, y0), max_balls=3)
         if not bboxes:
@@ -960,6 +1021,118 @@ class App:
         self._handle_ball(frame, bbox,
                           settled=self._ball_settled(crop, x0, y0, bbox,
                                                      prev_crop))
+
+    def poll_strip(self, frame) -> None:
+        """Number source: the 1..75 called-number board.
+
+        Faster and more stable than ball OCR: a called cell is a dark
+        fill, no animation, no settling.  Highlights every called cell
+        that is on the card and not yet daubed.
+        """
+        if self.card is None or self.grid is None or self.strip is None:
+            return
+        if not self.card_visible and self.popup is None:
+            return
+        try:
+            self.strip.locate(self.grid, frame.shape)
+            dark, stable, new, called, Ls, ref = self.strip.detect(frame)
+        except Exception:
+            return
+        if not self.strip.locked:
+            # First pass: seed the called set, no highlights for old calls.
+            # Wait for a debounced (stable) dark set so a single noisy frame
+            # at round start cannot seed phantom numbers.  Only seed cells
+            # that are clearly dark (strong drop), and never seed more than a
+            # sane number at once (a fresh round has 0-6 called numbers).
+            if not stable and not dark:
+                # board is empty -> legit fresh round
+                self.strip.lock(set())
+                self.strip.locked = True
+                return
+            if not stable:
+                # single-frame dark; wait for debounce before seeding
+                return
+            strong = {i for i in stable if (ref - float(Ls[i])) >= 22.0}
+            seed = strong if strong else stable
+            if len(seed) > 15:
+                seed = set()
+            self.strip.lock(seed)
+            self.strip.locked = True
+            return
+        # Recover unreadable (daubed) card cells from the 75-board's called
+        # set.  Only attempt once per lock; needs strip.called populated.
+        if (self.card is not None and self.strip.called
+                and not self._recovered_this_lock):
+            self._recovered_this_lock = True
+            try:
+                new_card, n_rec, n_amb = V.recover_daubs(
+                    self.card, self.strip.called_numbers())
+                if n_rec:
+                    self.card = new_card
+                    print(f"card: recovered {n_rec} daubed cell(s) "
+                          f"from 75-board")
+                if n_amb:
+                    print(f"card: {n_amb} ambiguous daubed cell(s) "
+                          f"left unreadable")
+            except Exception as e:
+                print("card recovery failed:", e)
+        needed = self.strip.needed_daubs(self.card, self.daubed)
+        if needed != self.current_cells:
+            self.current_cells = needed
+            if needed and self.card_visible and self.overlay_enabled:
+                self.show_cells(*needed)
+            elif not needed:
+                if self.overlay is not None:
+                    self.overlay.hide()
+            # The overlay dims every cell except the holes, so the card
+            # baseline (captured without the dim) is now stale.  Re-capture
+            # it after a few polls, once the dim is actually composited.
+            hole_sig = tuple(sorted(needed))
+            if hole_sig != self._strip_hole_sig:
+                self._strip_hole_sig = hole_sig
+                self._strip_rebase = 3
+        if needed:
+            # strip highlights are authoritative: keep them alive until the
+            # daub is seen or a new round starts (never let the 3.5 s
+            # "provisional" timeout clear a real called number)
+            self.highlight_deadline = time.time() + HIGHLIGHT_TIMEOUT
+        new_nums = self.strip.new_numbers(new)
+        if new_nums:
+            # A burst means the board was hidden at lock time (seeding) or a
+            # popup cleared it - real calls arrive one at a time.  Add them
+            # silently instead of firing a dozen false "called" alerts.
+            seed_burst = len(new_nums) > 3
+            if not seed_burst:
+                # persist memory atomically
+                try:
+                    temp_dir = os.path.join(BASE_DIR, "temp")
+                    os.makedirs(temp_dir, exist_ok=True)
+                    path = os.path.join(temp_dir, "called.json")
+                    data = {
+                        "card": [row[:] for row in self.card] if isinstance(self.card, list) else self.card,
+                        "called": sorted(self.strip.called),
+                        "current": sorted(self.current_cells),
+                        "ts": time.time(),
+                    }
+                    tmp = path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(data, f)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, path)
+                except Exception as e:
+                    print("strip persist failed:", e)
+            if seed_burst:
+                self.status("SCANNING",
+                            f"strip: seeded {len(new_nums)} numbers", "amber")
+            else:
+                stamp = time.strftime("%H:%M:%S")
+                for num in new_nums:
+                    letter = STRIP.letter_for_number(num)
+                    print(f"[{stamp}] strip: {letter} {num} called")
+                self.status("SCANNING" if self.card_visible else "CARD HIDDEN",
+                            "strip: " + ", ".join(str(n) for n in new_nums),
+                            "green" if self.card_visible else "amber")
 
     def _poll_instant(self, frame, bboxes, crop, rx0: int, ry0: int,
                       prev_crop) -> None:
@@ -1359,20 +1532,34 @@ class App:
             return
         self.last_round_check = now
 
+        # While the overlay dim is being re-baselined (after a highlight
+        # change), the card pixels are deliberately different from baseline.
+        # Skip the diff/card-hidden logic so we don't falsely hide the card
+        # and so daub detection waits for a clean baseline.
+        if self.strip is not None and self._strip_rebase > 0:
+            return
+
         if frame is None or self.grid is None or self.card is None:
             return
 
         # A provisional highlight must never survive forever.  If the user
         # daubs a different cell, the daub logic clears it immediately; this
         # catches a wrong hole that is simply never confirmed.
+        #
+        # v1.15: HIGHLIGHT_TIMEOUT was 0.0, which made this whole branch
+        # unreachable - the README still promised "unconfirmed highlights clear
+        # themselves" while the shipped code kept a phantom hole on screen until
+        # the next call.  Restored at 3.5 s, but the daub bookkeeping is kept:
+        # clearing the overlay must not stop a late daub from being counted.
         if (HIGHLIGHT_TIMEOUT > 0 and self.current_cells and self.card_visible
                 and now > self.highlight_deadline):
+            stale = [f"r{r + 1}c{c + 1}" for r, c in self.current_cells]
             self.current_cells = []
-            self.pending_cells.clear()
             self.instant_cells.clear()
             self.highlight_deadline = 0.0
             self.overlay.hide()
-            print("provisional highlight cleared - unconfirmed timeout")
+            print("provisional highlight expired - never daubed ("
+                  + ", ".join(stale) + ")")
             return
 
         # Locate the grid only when the saved grid-crop changed enough.  This
@@ -1418,10 +1605,22 @@ class App:
                 if (self.card_visible and self.current_cells
                         and self.overlay_enabled):
                     self.show_cells(*self.current_cells)
+                if self.strip is not None:
+                    self.strip.mark_card_changed()
             self.last_grid_crop = frame[self.grid.y0:self.grid.y1,
                                         self.grid.x0:self.grid.x1].copy()
             if not self.card_visible:
                 self._set_card_visible(True)
+            return
+
+        # In strip mode the overlay intentionally dims the card (everything
+        # except the holes).  That looks like ">= ROUND_CHANGE cells changed"
+        # but it is not a real cover/re-deal, so do not hide or OCR the card.
+        if self.strip is not None and self.current_cells:
+            if not self.card_visible:
+                self._set_card_visible(True)
+            self.last_grid_crop = frame[self.grid.y0:self.grid.y1,
+                                        self.grid.x0:self.grid.x1].copy()
             return
 
         # Many cells changed: a popup is covering the card, the card moved,
@@ -1576,6 +1775,10 @@ class App:
         self._capture_baseline(frame)
         self.overlay.hide()
         self.card_visible = True
+        if self.strip is not None:
+            self.strip.reset()
+            self._recovered_this_lock = False
+            self.strip.mark_card_changed()
         self.status("SCANNING", "new round", "green")
         for row in card:
             print("  " + " ".join(f"{v:>3}" if v is not None else "  -" for v in row))
@@ -1626,6 +1829,9 @@ class App:
 
         if not self.dry_run:
             self.status("WAITING FOR CARD", "keep the game visible", "amber")
+        if self.strip_mode:
+            self.strip = STRIP.StripTracker(calib_path=self.strip_calib_path)
+            print("strip mode: 1..75 board tracker enabled")
         self.detect()
 
         register_hotkeys()
@@ -1638,6 +1844,7 @@ class App:
         loops = 0
         polls = 0
         next_poll = time.perf_counter()
+        self._start_capture_watchdog()
         try:
             while self.running:
                 loops += 1
@@ -1650,7 +1857,10 @@ class App:
                     elif kid == 2:
                         self.overlay_enabled = not self.overlay_enabled
                         if self.overlay_enabled and self.current_cells:
-                            self.show_cells(*self.current_cells)
+                            try:
+                                self.show_cells(*self.current_cells)
+                            except Exception:
+                                self._guard_log()
                         else:
                             self.overlay.hide()
                         print("overlay", "on" if self.overlay_enabled else "off")
@@ -1710,9 +1920,22 @@ class App:
         try:
             self._confirm_pending(frame)
             self.check_round(frame)
-            self.poll_ball(frame)
+            if self.strip is not None:
+                self.poll_strip(frame)
+            else:
+                self.poll_ball(frame)
         except Exception:
             self._guard_log()
+        finally:
+            # a frame is never polled twice, so drop the cache with it
+            self._poll_changed_frame = None
+            self._poll_changed_value = -1
+            # Re-capture the card baseline once the overlay dim is composited.
+            if self.strip is not None and self._strip_rebase > 0:
+                self._strip_rebase -= 1
+                if self._strip_rebase == 0:
+                    self._capture_baseline(frame)
+                    self.last_grid_crop = None
 
     def _safe_detect(self, quiet: bool = False) -> None:
         """detect() with the same per-call fault isolation."""
@@ -1720,6 +1943,42 @@ class App:
             self.detect(quiet=quiet)
         except Exception:
             self._guard_log()
+
+    def _start_capture_watchdog(self) -> None:
+        threading.Thread(target=self._capture_watchdog,
+                         daemon=True).start()
+
+    def _capture_watchdog(self) -> None:
+        """Rebuild the capture when it stalls or dies.
+
+        bettercam's get_latest_frame() parks on an event with no
+        timeout: if its capture thread dies (driver reset,
+        monitor mode change, session switch, handle decay) the
+        main loop blocks inside grab() forever - the game runs on
+        and the user plays unprotected with a hung process.
+        Only another thread calling cam.stop() can wake that
+        wait, so the heal lives here: 1 Hz, 2.5 s without a fresh
+        frame -> stop + rebuild.  Guarded all the way down.
+        """
+        while self.running:
+            time.sleep(1.0)
+            if self.paused:
+                continue
+            if time.time() - self.last_frame_t < 2.5:
+                continue
+            print("capture stalled - rebuilding", flush=True)
+            try:
+                if self.cam is not None:
+                    try:
+                        self.cam.stop()
+                    except Exception:
+                        pass
+                self.start_capture()
+                print("capture rebuilt", flush=True)
+            except Exception:
+                self.cam = None
+                print("capture rebuild failed - will retry:")
+                traceback.print_exc()
 
     def cleanup(self) -> None:
         for kid in (1, 2, 3):
@@ -1763,6 +2022,10 @@ if __name__ == "__main__":
     ap.add_argument("--image", help="test against a still image instead of the screen")
     ap.add_argument("--dry-run", action="store_true",
                     help="do not display the overlay (test only)")
+    ap.add_argument("--strip", action="store_true",
+                    help="use the 1..75 called-number board instead of ball OCR")
+    ap.add_argument("--strip-calib", dest="strip_calib", default=None,
+                    help="path to strip_calib.json (geometry/colour overrides)")
     args = ap.parse_args()
 
     app = App()
@@ -1774,4 +2037,6 @@ if __name__ == "__main__":
     app.dry_run = args.dry_run
     app.max_frames = args.frames
     app.max_polls = args.polls
+    app.strip_mode = args.strip
+    app.strip_calib_path = args.strip_calib
     app.run()

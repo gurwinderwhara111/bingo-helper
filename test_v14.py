@@ -7,6 +7,8 @@ exception inside the watch loop.
 from __future__ import annotations
 
 import sys
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
@@ -133,6 +135,76 @@ class LoopIsolation(unittest.TestCase):
         for _ in range(5):
             application._poll_once(np.zeros((8, 8, 3), np.uint8))
         self.assertEqual(application.crash_count, 5)
+
+    def test_grab_swallows_dead_capture(self):
+        application = self._app()
+
+        class BoomCam:
+            def get_latest_frame(self):
+                raise RuntimeError("capture dead")
+
+            def stop(self):
+                pass
+
+        application.cam = BoomCam()
+        self.assertIsNone(application.grab())
+
+    def test_grab_updates_fresh_frame_clock(self):
+        application = self._app()
+
+        class Cam:
+            def get_latest_frame(self):
+                return np.zeros((8, 8, 3), np.uint8)
+
+        application.cam = Cam()
+        before = application.last_frame_t
+        time.sleep(0.01)
+        application.grab()
+        self.assertGreater(application.last_frame_t, before)
+
+    def test_watchdog_rebuilds_stalled_capture(self):
+        application = self._app()
+        application.running = True
+        calls = []
+
+        class Cam:
+            def get_latest_frame(self):
+                raise RuntimeError("dead")
+
+            def stop(self):
+                calls.append("stop")
+
+        application.cam = Cam()
+        application.start_capture = lambda: calls.append("rebuild")
+        application.last_frame_t = time.time() - 100.0  # stalled
+        t = threading.Thread(target=application._capture_watchdog,
+                             daemon=True)
+        t.start()
+        time.sleep(2.6)  # one watchdog cycle sees the stall and rebuilds
+        application.running = False
+        t.join(timeout=2.0)
+        self.assertIn("stop", calls)
+        self.assertIn("rebuild", calls)
+
+    def test_watchdog_stays_quiet_while_fresh(self):
+        application = self._app()
+        application.running = True
+        calls = []
+
+        class Cam:
+            def get_latest_frame(self):
+                return None
+
+        application.cam = Cam()
+        application.start_capture = lambda: calls.append("rebuild")
+        application.last_frame_t = time.time()  # fresh
+        t = threading.Thread(target=application._capture_watchdog,
+                             daemon=True)
+        t.start()
+        time.sleep(1.6)  # one watchdog cycle: 1.0s elapsed < 2.5s, no rebuild
+        application.running = False
+        t.join(timeout=2.0)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

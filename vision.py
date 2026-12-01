@@ -19,6 +19,24 @@ CANON = 500  # rectified grid is CANON x CANON
 BASE_DIR = Path(__file__).resolve().parent
 DIGIT_TEMPLATES_FILE = BASE_DIR / "assets" / "digit_templates.npz"
 FAST_DIGIT_MIN_SCORE = 0.82
+OCR_CELL_MIN_SCORE = 0.90      # v1.15: the OCR fallback needs a floor too
+FREE_CELL_MIN_BLOB = 0.30      # v1.15: ink-blob fraction that means "pumpkin", not a number
+POPUP_BALL_MIN_SCORE = 0.92    # v1.15: confidence floor for a Pick Me Up offer
+
+# v1.15 - scale-relative geometry.
+# Every threshold below used to be absolute pixels, which is why the whole pipeline
+# silently died when the browser was zoomed or the window was small: measured on the
+# labelled corpus, grid detection was 100% at 0.55x scale and 0% at 0.45x, and a
+# downscaled pink-band search produced 245 false bands out of 262 "detections".
+# All of these are fractions of the frame, so they survive zoom.
+HEADER_AREA_F = 0.00016        # of W*H      (500 px @1920x1080)
+HEADER_W_F = 0.018             # of W        (40 px @1920)
+HEADER_H_LO_F = 0.012          # of H        (15 px @1080)
+HEADER_H_HI_F = 0.075          # of H        (70 px @1080)
+HEADER_SPAN_F = 0.09           # of W        (200 px @1920)
+GRID_MIN_SPAN_F = 0.05         # of W/H      (100 px @1920x1080)
+PINK_BAND_MIN_H_F = 0.010      # of H        (14 px @1080)
+EVEN_MIN_GAP_F = 0.012         # of W        (25 px @1920)
 
 
 # ---------------------------------------------------------------- geometry
@@ -73,14 +91,23 @@ def _pick_even(coords, n: int = 6, gap_tol: int = 10, min_gap: int = 25):
 
 
 def find_header(img):
-    """Locate the coloured B/I/N/G/O strip: 3+ saturated blocks in one row."""
+    """Locate the coloured B/I/N/G/O strip: 3+ saturated blocks in one row.
+
+    v1.15: thresholds are relative to the frame (see the HEADER_* constants), so a
+    smaller window or a zoomed-out browser still yields a header instead of
+    silently returning None.
+    """
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     sat = (((hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 70)) * 255).astype(np.uint8)
     n, _, st, _ = cv2.connectedComponentsWithStats(sat, 8)
+    H, W = img.shape[:2]
+    min_area = max(60, HEADER_AREA_F * W * H)
+    min_w = max(14, HEADER_W_F * W)
+    h_lo, h_hi = max(8, HEADER_H_LO_F * H), HEADER_H_HI_F * H
     comps = []
     for i in range(1, n):
         x, y, w, h, area = st[i]
-        if area > 500 and 15 < h < 70 and w > 40:
+        if area >= min_area and h_lo < h < h_hi and w >= min_w:
             comps.append((int(x), int(y), int(w), int(h)))
     if not comps:
         return None
@@ -88,7 +115,7 @@ def find_header(img):
     groups: list[list] = []
     for c in comps:
         yc = c[1] + c[3] / 2
-        if groups and abs(yc - groups[-1][0]) < 12:
+        if groups and abs(yc - groups[-1][0]) < max(6, 0.012 * H):
             groups[-1][1].append(c)
         else:
             groups.append([yc, [c]])
@@ -98,7 +125,7 @@ def find_header(img):
             continue
         x0 = min(c[0] for c in g)
         x1 = max(c[0] + c[2] for c in g)
-        if x1 - x0 < 200:
+        if x1 - x0 < max(120, HEADER_SPAN_F * W):
             continue
         # Prefer the full five-letter header. A row of brightly daubed cells
         # can also form a wide group; the real header is above it and has all
@@ -138,7 +165,8 @@ def find_grid(img) -> Optional[Grid]:
             if int((hm[y, hx0:hx1] > 0).sum()) > 0.45 * hw]
     hp = [p for p in _collapse(rows) if p > hy1 + 10]
 
-    ys = _pick_even([hy1] + hp, 6) or _pick_even(hp, 6)
+    ys = _pick_even([hy1] + hp, 6, min_gap=max(12, int(EVEN_MIN_GAP_F * W))) \
+        or _pick_even(hp, 6, min_gap=max(12, int(EVEN_MIN_GAP_F * W)))
 
     # --- vertical boundaries. When several cells are daubed, grid lines can
     # be covered and neither set of internal lines is complete. Search a
@@ -162,7 +190,7 @@ def find_grid(img) -> Optional[Grid]:
     cols = [x for x in range(x_lo, x_hi)
             if int((vm[gy0:gy1, x] > 0).sum()) > col_frac * gh]
     cols = _collapse(cols)
-    xs = _pick_even(cols, 6)
+    xs = _pick_even(cols, 6, min_gap=max(12, int(EVEN_MIN_GAP_F * W)))
 
     if xs is None:
         # Keep only candidates near the header ends, then infer five equal
@@ -193,7 +221,8 @@ def find_grid(img) -> Optional[Grid]:
         ys = _even_span(hy1, bottom)
 
     if (xs[0] < 0 or ys[0] < 0 or xs[-1] >= W or ys[-1] >= H
-            or xs[-1] - xs[0] < 100 or ys[-1] - ys[0] < 100):
+            or xs[-1] - xs[0] < max(60, GRID_MIN_SPAN_F * W)
+            or ys[-1] - ys[0] < max(60, GRID_MIN_SPAN_F * H)):
         return None
 
     # A bingo card's 5x5 grid is essentially square. Reject a loose
@@ -461,13 +490,47 @@ def is_free_cell(cell, min_ratio: float = 0.28) -> bool:
 
     The centre free space is skipped before this is called.  A few event cards
     show a second free/wild cell; it must count as marked or every bingo answer
-    after it is wrong.  The check is deliberately visual, not "OCR failed",
-    so a genuinely unreadable number cannot silently become a free cell.
+    after it is wrong.
+
+    v1.15: the orange HSV range alone made this a seasonal time bomb - the moment
+    the game ships a non-orange pumpkin (or a pale "FREE" tile) the cell stops
+    being recognised, its number reads as None, and `validate_card` rejects the
+    whole card forever.  The colour check stays as the fast path, but a cell whose
+    ink forms one big blob and never segments into 1-2 digits counts as free too.
     """
+    if cell is None or cell.size == 0:
+        return False
     hsv = cv2.cvtColor(cell, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     orange = ((h >= 5) & (h <= 32) & (s >= 90) & (v >= 90))
-    return float(orange.mean()) >= min_ratio
+    if float(orange.mean()) >= min_ratio:
+        return True
+    return _unreadable_blob(cell)
+
+
+def _unreadable_blob(cell) -> bool:
+    """True when a cell holds one large solid shape and no digit-like ink.
+
+    A number is 1-2 thin, separated strokes.  A pumpkin/wild tile is one fat
+    connected blob covering a big fraction of the cell.  This is what makes the
+    free-cell check survive a skin change.
+    """
+    g = cv2.cvtColor(cell, cv2.COLOR_BGR2GRAY)
+    _, th = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    n, _, st, _ = cv2.connectedComponentsWithStats(th, 8)
+    if n <= 1:
+        return False
+    areas = st[1:, cv2.CC_STAT_AREA]
+    total = cell.shape[0] * cell.shape[1]
+    j = 1 + int(areas.argmax())
+    biggest = int(st[j, cv2.CC_STAT_AREA])
+    if biggest < FREE_CELL_MIN_BLOB * total:
+        return False
+    bw = int(st[j, cv2.CC_STAT_WIDTH])
+    bh = int(st[j, cv2.CC_STAT_HEIGHT])
+    if bw < 0.35 * cell.shape[1] or bh < 0.35 * cell.shape[0]:
+        return False
+    return split_digits(cell) == []
 
 
 def read_card_ex(engine, warped, size: int = CANON, daubed=None, old=None):
@@ -501,7 +564,13 @@ def read_card_ex(engine, warped, size: int = CANON, daubed=None, old=None):
             lo, hi = COL_RANGES[c]
             if 1 <= len(digits) <= 2:
                 num = int(digits)
-                if 1 <= num <= 75 and lo <= num <= hi:
+                # v1.15: the OCR fallback used to accept any 1-2 ASCII digits in
+                # column range as fact. That is how a clipped "11" became a
+                # confident "1" and locked a wrong number for the whole round.
+                # A cell the OCR is not sure about stays unreadable so the
+                # template path or a later frame can decide it.
+                if (1 <= num <= 75 and lo <= num <= hi
+                        and sc >= OCR_CELL_MIN_SCORE):
                     v = num
             if v:
                 values[r][c] = v
@@ -852,7 +921,210 @@ def read_ball_robust(engine, img, bbox, min_score: float = 0.90,
             "number": num, "number_score": best}
 
 
+# ---- v1.15 cheap ball read (advisory only) --------------------------------
+# Measured on the i3-1115G4 that runs this tool:
+#   OCR ball read ......... 131.4 ms/ball, and the unshrunk crop succeeds on only
+#                           34/44 balls (the rest burn all 5 shrink factors of
+#                           read_ball_robust, which is where the 3064 ms worst-case
+#                           commit latency in bingo.log comes from)
+#   digit-template read .... 1.41 ms/ball  (93x cheaper) with IDENTICAL accuracy on
+#                           the current ball (25/28 on the labelled corpus).
+#
+# But an ungated template-first reader LOST 3 of 8 committed balls in the offline
+# replay, because a mid-flight ball is smeared and semi-transparent and the
+# template happily returns a confident wrong number, which then poisons the
+# two-read confirm.  So this read is ADVISORY: it answers "which ball is this,
+# cheaply" for the change gate and the repeat gate, while the commit still goes
+# through the OCR read.  The caller must only trust it on a settled ball.
+BALL_TEMPLATE_MIN_SCORE = 0.85
+
+
+def ball_inner_binary(img, bbox):
+    """(binary_ink, inner_colour) for a ball box, mirroring read_ball's geometry."""
+    x, y, w, h = bbox
+    cx, cy = x + w // 2, y + h // 2
+    r = min(w, h) // 2
+    inset = max(2, int(r * 0.22))
+    H, W = img.shape[:2]
+    ix0, ix1 = max(0, cx - r + inset), min(W, cx + r - inset)
+    iy0, iy1 = max(0, cy - r + inset), min(H, cy + r - inset)
+    inner = img[iy0:iy1, ix0:ix1]
+    if inner.size == 0:
+        return None, None
+    g = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY)
+    _, th = cv2.threshold(g, 130, 255, cv2.THRESH_BINARY_INV)
+    hh, ww = th.shape
+    m = max(1, int(0.06 * min(hh, ww)))
+    th[:m, :] = 0
+    th[-m:, :] = 0
+    th[:, :m] = 0
+    th[:, -m:] = 0
+    return th, inner
+
+
+def _digit_masks_from_band(band):
+    """Segment one horizontal ink band into 1-2 normalised 32x32 digit masks."""
+    col = (band > 0).sum(axis=0)
+    runs, inrun, start = [], False, 0
+    for x, c in enumerate(col):
+        if c > 0 and not inrun:
+            start, inrun = x, True
+        elif c == 0 and inrun:
+            runs.append([start, x])
+            inrun = False
+    if inrun:
+        runs.append([start, len(col)])
+    merged: list[list[int]] = []
+    for r in runs:
+        if merged and r[0] - merged[-1][1] <= 1:
+            merged[-1][1] = r[1]
+        else:
+            merged.append(r)
+    if len(merged) not in (1, 2):
+        return []
+    out = []
+    for x0, x1 in merged:
+        sub = band[:, x0:x1]
+        ys, xs = np.where(sub > 0)
+        if len(xs) == 0:
+            return []
+        crop = sub[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        hh, ww = crop.shape
+        s = max(hh, ww)
+        pad = np.zeros((s, s), np.uint8)
+        pad[(s - hh) // 2:(s - hh) // 2 + hh, (s - ww) // 2:(s - ww) // 2 + ww] = crop
+        out.append(cv2.resize(pad, (32, 32), interpolation=cv2.INTER_AREA))
+    return out
+
+
+def read_ball_template(img, bbox, templates=None,
+                       min_score: float = BALL_TEMPLATE_MIN_SCORE):
+    """Read a ball's number with digit templates. Returns (number, score).
+
+    Same output contract as read_ball_robust for the number, ~93x cheaper.
+    Returns (None, 0.0) when the read is not confident.
+    """
+    if templates is None:
+        templates = load_digit_templates()
+    if templates is None:
+        return None, 0.0
+    th, _ = ball_inner_binary(img, bbox)
+    if th is None:
+        return None, 0.0
+    bands = _row_bands(th)
+    if len(bands) >= 2:
+        bands = bands[1:]          # bottom band carries the number
+    digits: list[str] = []
+    scores: list[float] = []
+    for b0, b1 in bands:
+        for mask in _digit_masks_from_band(th[b0:b1]):
+            lab, sc = match_digit_mask(mask, templates)
+            if lab is None or sc < min_score:
+                return None, 0.0
+            digits.append(lab)
+            scores.append(sc)
+    if not digits or not scores:
+        return None, 0.0
+    try:
+        num = int("".join(digits))
+    except ValueError:
+        return None, 0.0
+    if not 1 <= num <= 75:
+        return None, 0.0
+    return num, min(scores)
+
+
 # ---------------------------------------------------------------- power-up popups
+
+def find_popup_slots(img, band, region=None, max_slots: int = 6):
+    """Where the Pick Me Up offered balls are, as a list of bboxes.
+
+    v1.15 - this is the fix for the worst measured failure in the project: the
+    log showed 35 popup reads producing only ~14 usable answers, because
+    `find_popup_balls` looks for up to four circles in ONE ROW and gives up with
+    "fewer than 4 balls read - manual".
+
+    The real layout is not a row.  Read straight off the reference screenshot:
+    the four offers are a diamond wrapped around the coffee-cup mascot -
+    one top-centre, one left, one right, one bottom-centre - which a row detector
+    sees as 0-2 circles.  So:
+
+      1. take whatever circles Hough does find (any layout),
+      2. then add candidate slots from a small library of layouts measured from
+         the reference artwork, expressed as fractions of the title band so they
+         survive zoom,
+      3. de-duplicate and return up to `max_slots` boxes.
+
+    The caller reads every slot; a slot that does not read is simply not offered.
+    Reading a few extra boxes is far cheaper than telling the user "choose
+    manually" after they already spent the power-up.
+    """
+    x0, y0, x1, y1 = region if region is not None else (0, 0, img.shape[1], img.shape[0])
+    bx, by, bw, bh = band
+    bcx, bcy = bx + bw / 2, by + bh
+
+    found = []
+    if region is not None:
+        for b in find_popup_balls(img, region, max_balls=max_slots):
+            found.append(b)
+
+    # Layout templates: (dx, dy) as fractions of the band width, measured from
+    # `power up types with images examples/Power Up Pick Me Up ...png`.
+    layouts = {
+        "diamond": [(0.000, 0.160), (-0.224, 0.426), (0.221, 0.424), (0.000, 0.647)],
+        "row": [(i - 1.5) * 0.26 for i in range(4)],
+        "row2": [(-0.26, 0.20), (0.26, 0.20), (-0.26, 0.55), (0.26, 0.55)],
+    }
+    slots = list(found)
+    for name, pts in layouts.items():
+        for dx, dy in pts:
+            cx = bcx + dx * bw
+            cy = bcy + dy * bw
+            r = 0.10 * bw
+            slot = (int(cx - r), int(cy - r), int(2 * r), int(2 * r))
+            if slot[0] < x0 or slot[1] < y0 or slot[0] + slot[2] > x1 or slot[1] + slot[3] > y1:
+                continue
+            slots.append(slot)
+
+    # de-duplicate by centre distance, keep the detected boxes first
+    out: list[tuple[int, int, int, int]] = []
+    for s in slots:
+        scx, scy = s[0] + s[2] / 2, s[1] + s[3] / 2
+        if any(((scx - (o[0] + o[2] / 2)) ** 2 + (scy - (o[1] + o[3] / 2)) ** 2) ** 0.5
+               < 0.5 * max(s[2], o[2]) for o in out):
+            continue
+        out.append(s)
+    out.sort(key=lambda s: (round((s[1] + s[3] / 2) / max(1.0, 0.25 * bw)), s[0]))
+    return out[:max_slots]
+
+
+def read_popup_offers(engine, img, slots, workers: int = 2):
+    """Read every offered ball slot, in parallel.
+
+    Two workers is the measured optimum on a 2-core i3-1115G4: four OCR calls
+    take 314 ms serially, 131 ms with two threads, and 135-145 ms with three or
+    four, so more threads only add contention.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(bbox):
+        ball = read_ball(engine, img, bbox)
+        num = ball["number"]
+        if (num is None or not (1 <= num <= 75)
+                or ball["number_score"] < POPUP_BALL_MIN_SCORE):
+            ball = read_ball_robust(engine, img, bbox,
+                                    min_score=POPUP_BALL_MIN_SCORE)
+            num = ball["number"]
+        if num is None or not (1 <= num <= 75):
+            return None
+        if ball["number_score"] < POPUP_BALL_MIN_SCORE:
+            return None
+        return ball
+
+    if workers <= 1 or len(slots) <= 1:
+        return [b for b in (one(s) for s in slots) if b is not None]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return [b for b in ex.map(one, slots) if b is not None]
 
 def find_pink_band(img):
     """Locate the wide pink/red title strip used by Pick Me Up."""
@@ -867,7 +1139,7 @@ def find_pink_band(img):
     best = None
     for i in range(1, n):
         x, y, bw, bh, area = st[i]
-        if bw < 0.12 * w or bh < 14 or bh > 0.25 * h:
+        if bw < 0.12 * w or bh < max(6, PINK_BAND_MIN_H_F * h) or bh > 0.25 * h:
             continue
         if bw / max(bh, 1) < 2.5:
             continue
@@ -1086,6 +1358,77 @@ def locate_number(values, n: int):
             if values[r][c] == n:
                 return r, c
     return None
+
+
+# ---------------------------------------------------------------- daub recovery
+
+def recover_daubs(card, called_numbers):
+    """Fill unreadable (daubed) card cells from the 75-board's called set.
+
+    ``card`` is a 5x5 list-of-lists where ``None`` marks an unreadable cell.
+    The free space at (2, 2) is always skipped.  Returns a NEW card (the
+    input is never mutated) plus counts of recovered and still-ambiguous
+    cells.
+
+    Recovery is intentionally conservative: a single unreadable cell with a
+    single missing called number is filled; anything else stays ``None`` and
+    is reported as ambiguous, because assigning several missing numbers to
+    several blank cells cannot be done uniquely.
+    """
+    # deep copy so the caller's card is never mutated
+    new_card = [list(row) for row in card]
+    called = set(called_numbers)
+
+    # collect readable values (skip free space)
+    readable_vals: set = set()
+    for r in range(5):
+        for c in range(5):
+            if r == 2 and c == 2:
+                continue
+            v = card[r][c]
+            if v is not None:
+                readable_vals.add(v)
+
+    # unreadable (None) cells, excluding the free space
+    none_cells = [(r, c) for r in range(5) for c in range(5)
+                  if not (r == 2 and c == 2) and card[r][c] is None]
+    count_none = len(none_cells)
+
+    missing = called - readable_vals
+
+    n_recovered = 0
+    if count_none == 0:
+        return new_card, 0, 0
+
+    # unambiguous case: exactly one blank cell and exactly one missing number
+    if count_none == 1 and len(missing) == 1:
+        r, c = none_cells[0]
+        new_card[r][c] = next(iter(missing))
+        n_recovered = 1
+        return new_card, n_recovered, 0
+
+    # ambiguous: leave as None, log the counts
+    print(f"{count_none} unreadable cells, {len(missing)} missing numbers "
+          f"— ambiguous")
+    n_ambiguous = len(missing) if missing else count_none
+    return new_card, 0, n_ambiguous
+
+
+def recover_daubs_from_strip(card, strip_tracker):
+    """Thin wrapper: pull called numbers out of a StripTracker's ``called`` set.
+
+    Uses ``strip.number_for`` to convert each called cell index into its
+    number, then delegates to :func:`recover_daubs`.
+    """
+    import strip as _strip
+    called_numbers = []
+    for idx in getattr(strip_tracker, "called", set()) or set():
+        try:
+            r, c = _strip.index_to_rc(idx)
+            called_numbers.append(_strip.number_for(r, c))
+        except Exception:
+            continue
+    return recover_daubs(card, called_numbers)
 
 
 # ---------------------------------------------------------------- annotation

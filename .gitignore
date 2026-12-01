@@ -23,3 +23,14 @@ Thumbs.db
 # Gameplay recordings
 gameplay videos/
 
+# Temp runtime memory (created by strip mode)
+temp/
+
+# Training screenshots (large; keep locally)
+screenshots for traning on when balls comes and the diff diff drid numner and ball numbers/
+
+# Scratch / one-off patch scripts
+tools/_*.py
+tools/_trace_*.txt
+tools/_trace_*.py
+TODO.md
