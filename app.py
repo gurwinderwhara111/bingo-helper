@@ -823,9 +823,19 @@ class App:
         self.lock_candidate_n = 0
 
         # Valid card: lock this round. All later calls use this saved copy.
+        old_card = self.card
         self.grid = grid
         self.card = card
         self.card_scores = scores
+        # F8 rescan: if the card really changed (new round dealt while the
+        # auto-detector had not caught it yet) the old click memory belongs
+        # to the old numbers.  Keep it only when the SAME card is re-locked,
+        # otherwise a different number at a previously clicked cell would be
+        # suppressed and skipped.
+        if old_card is not None and old_card != card:
+            self.auto_daub_clicked.clear()
+            self.auto_daub_history.clear()
+            self._auto_daub_loaded = False
         initial_daubs = self._seed_daubs(warped, free)
         self.last_calls.clear()
         self.not_on_card.clear()
