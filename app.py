@@ -394,15 +394,23 @@ class App:
                     continue
                 cx = (g.xs[c] + g.xs[c + 1]) // 2
                 cy = (g.ys[r] + g.ys[r + 1]) // 2
-                user32.SetCursorPos(cx, cy)
-                user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
-                # A 0 ms press is dropped by some browsers/canvas games.
-                # 8 ms is invisible to the player but makes the click land.
-                time.sleep(0.008)
-                user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+                # Mark before the physical click so an exception after mouse_up
+                # cannot cause a second click on the next tick (-100 risk).
                 self.auto_daub_clicked.add((r, c))
                 num = self.card[r][c] if self.card is not None else None
                 self.auto_daub_history.append((num, time.time()))
+                try:
+                    user32.SetCursorPos(cx, cy)
+                    user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+                    # A 0 ms press is dropped by some browsers/canvas games.
+                    # 8 ms is invisible to the player but makes the click land.
+                    time.sleep(0.008)
+                    user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+                except Exception:
+                    # Click may have partially happened; keep the dedupe mark
+                    # (safer than double-clicking) but surface the error.
+                    print(f"auto-daub: click failed for r{r+1}c{c+1} ({num})")
+                    raise
                 print(f"auto-daub: clicked r{r+1}c{c+1} "
                       f"({num})  total={len(self.auto_daub_history)}")
         finally:
@@ -1319,7 +1327,8 @@ class App:
         # does not show these, so handle them here too (strip mode has no
         # poll_ball).  _poll_instant reads all of them in one pass, filters
         # to on-card cells, and (if auto-daub is on) clicks them in a batch.
-        if (self.card_visible and self.popup is None and self.grid is not None):
+        if (self.card_visible and self.popup is None and self.grid is not None
+                and self._strip_rebase == 0):
             try:
                 x0, y0, x1, y1 = self._ball_region(frame)
                 crop = frame[y0:y1, x0:x1]
@@ -1840,6 +1849,11 @@ class App:
         # except the holes).  That looks like ">= ROUND_CHANGE cells changed"
         # but it is not a real cover/re-deal, so do not hide or OCR the card.
         if self.strip is not None and self.current_cells:
+            # A Pick Me Up popup can also cause this large diff while holes
+            # are alive.  Check it BEFORE the strip early-return, otherwise
+            # auto-daub would click through a popup it never noticed.
+            if self._check_pick_me_up(frame):
+                return
             if not self.card_visible:
                 self._set_card_visible(True)
             self.last_grid_crop = frame[self.grid.y0:self.grid.y1,
